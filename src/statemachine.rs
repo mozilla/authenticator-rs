@@ -6,10 +6,8 @@ use crate::authenticatorservice::{RegisterArgs, SignArgs};
 use crate::ctap2;
 use crate::ctap2::client_data::ClientDataHash;
 use crate::ctap2::commands::client_pin::Pin;
-use crate::ctap2::preflight::{
-    silently_discover_app_id_credentials, silently_discover_credentials,
-};
-use crate::ctap2::server::{RelyingParty, UserVerificationRequirement};
+use crate::ctap2::preflight::{do_credential_list_filtering_ctap1, silently_discover_credentials};
+use crate::ctap2::server::RelyingParty;
 use crate::errors::AuthenticatorError;
 use crate::statecallback::StateCallback;
 use crate::status_update::{send_status, InteractiveUpdate};
@@ -17,7 +15,7 @@ use crate::transport::device_selector::{
     BlinkResult, Device, DeviceBuildParameters, DeviceCommand, DeviceSelectorEvent,
 };
 use crate::transport::platform::transaction::Transaction;
-use crate::transport::{hid::HIDDevice, FidoDevice, FidoProtocol};
+use crate::transport::{hid::HIDDevice, CtapVersionSupport, FidoDevice, FidoProtocol};
 use crate::{InteractiveRequest, ManageResult};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -63,32 +61,28 @@ impl StateMachine {
         args: &SignArgs,
         status: &Sender<crate::StatusUpdate>,
     ) -> bool {
-        // Holding the credential doesn't help a token that `ctap2::sign` rejects anyway.
-        if dev.get_protocol() == FidoProtocol::CTAP1
-            && args.user_verification_req == UserVerificationRequirement::Required
-        {
-            return false;
-        }
         let client_data_hash = ClientDataHash(args.client_data_hash);
-        let holds_app_id_credential = args.extensions.app_id.as_ref().is_some_and(|app_id| {
-            silently_discover_app_id_credentials(
-                dev,
-                &args.allow_list,
-                app_id,
-                &client_data_hash,
-                status,
-            )
-            .is_some()
+        let app_id_rp = args.extensions.app_id.as_deref().map(RelyingParty::from);
+        let rp = RelyingParty::from(args.relying_party_id.as_str());
+        let holds_credential = app_id_rp.iter().chain([&rp]).any(|rp| {
+            if args.use_ctap1_fallback {
+                // The token is only downgraded to CTAP1 after the selection, so that a CTAP 2.1
+                // token can still be selected with the Selection command: the discovery has to
+                // speak CTAP1 on its own.
+                do_credential_list_filtering_ctap1(
+                    dev,
+                    &args.allow_list,
+                    rp,
+                    &client_data_hash,
+                    status,
+                )
+                .is_some()
+            } else {
+                !silently_discover_credentials(dev, &args.allow_list, rp, &client_data_hash, status)
+                    .is_empty()
+            }
         });
-        holds_app_id_credential
-            || !silently_discover_credentials(
-                dev,
-                &args.allow_list,
-                &RelyingParty::from(args.relying_party_id.as_str()),
-                &client_data_hash,
-                status,
-            )
-            .is_empty()
+        holds_credential
     }
 
     fn wait_for_device_selector(
@@ -163,6 +157,21 @@ impl StateMachine {
         status: Sender<crate::StatusUpdate>,
         callback: StateCallback<crate::Result<crate::RegisterResult>>,
     ) {
+        // Could the request be handled by a CTAP1 authenticator?
+        let ctap2_only = {
+            if let Err(e) = ctap2::check_ctap1_register_compatibility(&args) {
+                if args.use_ctap1_fallback {
+                    // There's no way a CTAP1 authenticator could approve this request, so cancel early.
+                    callback.call(Err(e));
+                    return;
+                }
+
+                true
+            } else {
+                false
+            }
+        };
+
         // Abort any prior register/sign calls.
         self.cancel();
         let cbc = callback.clone();
@@ -175,12 +184,28 @@ impl StateMachine {
                     Some(dev) => dev,
                     None => return,
                 };
+
+                if ctap2_only && !dev.supports_ctap2() {
+                    // CTAP1-only authenticator with a CTAP2-only request.
+                    let _ = selector.send(DeviceSelectorEvent::NotAToken(dev.id()));
+                    return;
+                }
+
+                if args.use_ctap1_fallback && !dev.supports_ctap1() {
+                    // CTAP2-only authenticator with a CTAP1-only request.
+                    let _ = selector.send(DeviceSelectorEvent::NotAToken(dev.id()));
+                    return;
+                }
+
                 if !Self::wait_for_device_selector(&mut dev, false, &selector, &status, alive) {
                     return;
                 };
 
-                if args.use_ctap1_fallback {
-                    dev.downgrade_to_ctap1();
+                if args.use_ctap1_fallback && dev.downgrade_to_ctap1().is_err() {
+                    // We shouldn't reach this, but not downgrading early lets us use CTAP 2.1
+                    // device selection on devices that support it.
+                    let _ = selector.send(DeviceSelectorEvent::NotAToken(dev.id()));
+                    return;
                 }
 
                 info!("Device {:?} continues with the register process", dev.id());
@@ -203,6 +228,20 @@ impl StateMachine {
         status: Sender<crate::StatusUpdate>,
         callback: StateCallback<crate::Result<crate::SignResult>>,
     ) {
+        // Could the request be handled by a CTAP1 authenticator?
+        let ctap2_only = {
+            if let Err(e) = ctap2::check_ctap1_sign_compatibility(&args) {
+                if args.use_ctap1_fallback {
+                    // There's no way a CTAP1 authenticator could approve this request, so cancel early.
+                    callback.call(Err(e));
+                    return;
+                }
+                true
+            } else {
+                false
+            }
+        };
+
         // Abort any prior register/sign calls.
         self.cancel();
         let cbc = callback.clone();
@@ -216,11 +255,19 @@ impl StateMachine {
                     Some(dev) => dev,
                     None => return,
                 };
-                // Before the selection, so that the silent discovery speaks the protocol of the
-                // actual request.
-                if args.use_ctap1_fallback {
-                    dev.downgrade_to_ctap1();
+
+                if ctap2_only && !dev.supports_ctap2() {
+                    // CTAP1-only authenticator with a CTAP2-only request.
+                    let _ = selector.send(DeviceSelectorEvent::NotAToken(dev.id()));
+                    return;
                 }
+
+                if args.use_ctap1_fallback && !dev.supports_ctap1() {
+                    // CTAP2-only authenticator with a CTAP1-only request.
+                    let _ = selector.send(DeviceSelectorEvent::NotAToken(dev.id()));
+                    return;
+                }
+
                 let holds_credential = Self::holds_allowed_credential(&mut dev, &args, &status);
                 // The token may have been removed during the silent discovery, whose errors
                 // read as "no credential": it must not become a candidate.
@@ -236,6 +283,13 @@ impl StateMachine {
                 ) {
                     return;
                 };
+
+                if args.use_ctap1_fallback && dev.downgrade_to_ctap1().is_err() {
+                    // We shouldn't reach this, but not downgrading early lets us use CTAP 2.1
+                    // device selection on devices that support it.
+                    let _ = selector.send(DeviceSelectorEvent::NotAToken(dev.id()));
+                    return;
+                }
 
                 info!("Device {:?} continues with the signing process", dev.id());
                 if ctap2::sign(&mut dev, args.clone(), status, callback.clone(), alive) {
@@ -483,6 +537,8 @@ impl StateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consts::Capability;
+    use crate::ctap2::commands::get_info::AuthenticatorInfo;
     use crate::ctap2::commands::{CommandError, StatusCode};
     use crate::ctap2::preflight::tests::{
         new_assertion_response, new_check_key_handle, new_credential, new_silent_assert,
@@ -491,7 +547,7 @@ mod tests {
         AuthenticationExtensionsClientInputs, PublicKeyCredentialDescriptor,
         UserVerificationRequirement,
     };
-    use crate::transport::device_selector::tests::{make_device_simple_u2f, make_device_with_pin};
+    use crate::transport::device_selector::tests::{gen_info, make_device_with_pin};
     use crate::transport::errors::HIDError;
 
     fn sign_args(allow_list: &[PublicKeyCredentialDescriptor], app_id: Option<&str>) -> SignArgs {
@@ -550,14 +606,19 @@ mod tests {
     }
 
     #[test]
-    fn test_ctap1_token_cannot_answer_when_user_verification_is_required() {
+    fn test_ctap1_fallback_discovers_in_ctap1_before_the_downgrade() {
         let mut dev = Device::new_skipping_serialization("statemachine").unwrap();
-        make_device_simple_u2f(&mut dev);
+        // Speaks both protocols, and is not downgraded yet.
+        dev.set_device_info(gen_info(dev.id(), Capability::WINK | Capability::CBOR));
+        dev.set_cid([1, 2, 3, 4]);
+        dev.create_channel();
+        dev.set_authenticator_info(AuthenticatorInfo::default());
+        assert!(dev.supports_ctap1());
+        assert_eq!(FidoProtocol::CTAP2, dev.get_protocol());
+
         let allow_list = vec![new_credential(1, 4)];
         let rp = RelyingParty::from("example.com");
         let client_data_hash = ClientDataHash([0; 32]);
-        // The token holds the key handle, but `ctap2::sign` rejects a CTAP1 token when user
-        // verification is required.
         dev.add_upcoming_ctap1_request(&new_check_key_handle(
             &rp,
             &client_data_hash,
@@ -567,10 +628,9 @@ mod tests {
 
         let (tx, _rx) = channel();
         let mut args = sign_args(&allow_list, None);
-        args.user_verification_req = UserVerificationRequirement::Required;
-        assert!(!StateMachine::holds_allowed_credential(
-            &mut dev, &args, &tx
-        ));
+        args.use_ctap1_fallback = true;
+        assert!(StateMachine::holds_allowed_credential(&mut dev, &args, &tx));
+        assert_eq!(FidoProtocol::CTAP2, dev.get_protocol());
     }
 
     #[test]
