@@ -608,12 +608,12 @@ fn interactive_status_callback(status_rx: Receiver<StatusUpdate>, do_logging: bo
                         return;
                     }
                     TopLevelOperation::Pin(op) => {
-                        let raw_new_pin = rpassword::prompt_password_stderr("Enter new PIN: ")
+                        let raw_new_pin = rpassword::prompt_password("Enter new PIN: ")
                             .expect("Failed to read PIN");
                         let new_pin = Pin::new(&raw_new_pin);
                         if op == PinOperation::Change {
                             let raw_curr_pin =
-                                rpassword::prompt_password_stderr("Enter current PIN: ")
+                                rpassword::prompt_password("Enter current PIN: ")
                                     .expect("Failed to read PIN");
                             let curr_pin = Pin::new(&raw_curr_pin);
                             tx.as_ref()
@@ -688,7 +688,7 @@ fn interactive_status_callback(status_rx: Receiver<StatusUpdate>, do_logging: bo
             }
             Ok(StatusUpdate::PinUvError(StatusPinUv::PinRequired(sender))) => {
                 let raw_pin =
-                    rpassword::prompt_password_stderr("Enter PIN: ").expect("Failed to read PIN");
+                    rpassword::prompt_password("Enter PIN: ").expect("Failed to read PIN");
                 sender.send(Pin::new(&raw_pin)).expect("Failed to send PIN");
                 continue;
             }
@@ -700,7 +700,7 @@ fn interactive_status_callback(status_rx: Receiver<StatusUpdate>, do_logging: bo
                     ))
                 );
                 let raw_pin =
-                    rpassword::prompt_password_stderr("Enter PIN: ").expect("Failed to read PIN");
+                    rpassword::prompt_password("Enter PIN: ").expect("Failed to read PIN");
                 sender.send(Pin::new(&raw_pin)).expect("Failed to send PIN");
                 continue;
             }

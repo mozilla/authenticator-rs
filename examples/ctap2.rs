@@ -125,7 +125,7 @@ fn main() {
             }
             Ok(StatusUpdate::PinUvError(StatusPinUv::PinRequired(sender))) => {
                 let raw_pin =
-                    rpassword::prompt_password_stderr("Enter PIN: ").expect("Failed to read PIN");
+                    rpassword::prompt_password("Enter PIN: ").expect("Failed to read PIN");
                 sender.send(Pin::new(&raw_pin)).expect("Failed to send PIN");
                 continue;
             }
@@ -137,7 +137,7 @@ fn main() {
                     ))
                 );
                 let raw_pin =
-                    rpassword::prompt_password_stderr("Enter PIN: ").expect("Failed to read PIN");
+                    rpassword::prompt_password("Enter PIN: ").expect("Failed to read PIN");
                 sender.send(Pin::new(&raw_pin)).expect("Failed to send PIN");
                 continue;
             }

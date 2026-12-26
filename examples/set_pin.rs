@@ -55,9 +55,9 @@ fn main() {
         }
     };
 
-    let new_pin = rpassword::prompt_password_stderr("Enter new PIN: ").expect("Failed to read PIN");
+    let new_pin = rpassword::prompt_password("Enter new PIN: ").expect("Failed to read PIN");
     let repeat_new_pin =
-        rpassword::prompt_password_stderr("Enter it again: ").expect("Failed to read PIN");
+        rpassword::prompt_password("Enter it again: ").expect("Failed to read PIN");
     if new_pin != repeat_new_pin {
         println!("PINs did not match!");
         return;
@@ -81,7 +81,7 @@ fn main() {
             }
             Ok(StatusUpdate::PinUvError(StatusPinUv::PinRequired(sender))) => {
                 let raw_pin =
-                    rpassword::prompt_password_stderr("Enter PIN: ").expect("Failed to read PIN");
+                    rpassword::prompt_password("Enter PIN: ").expect("Failed to read PIN");
                 sender.send(Pin::new(&raw_pin)).expect("Failed to send PIN");
                 continue;
             }
@@ -93,7 +93,7 @@ fn main() {
                     ))
                 );
                 let raw_pin =
-                    rpassword::prompt_password_stderr("Enter PIN: ").expect("Failed to read PIN");
+                    rpassword::prompt_password("Enter PIN: ").expect("Failed to read PIN");
                 sender.send(Pin::new(&raw_pin)).expect("Failed to send PIN");
                 continue;
             }
