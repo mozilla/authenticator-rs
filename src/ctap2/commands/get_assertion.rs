@@ -394,6 +394,14 @@ impl GetAssertion {
             None => AuthenticatorAttachment::Unknown,
         };
 
+        // CTAP 2.0 devices can omit the credentials in their response, if the given allowList was
+        // only 1 entry long. The list sent here can be narrower than the caller's (pre-flight
+        // filtering and PRF evalByCredential both narrow it), the caller therefore can't reliably
+        // tell which credential was used, so we fill it in here.
+        if result.assertion.credentials.is_none() && self.allow_list.len() == 1 {
+            result.assertion.credentials = Some(self.allow_list[0].clone());
+        }
+
         // Handle extensions whose outputs are not encoded in the authenticator data.
         // 1. appId
         if let Some(app_id) = &self.extensions.app_id {
@@ -2082,7 +2090,7 @@ pub mod test {
                 },
                 server::{
                     AuthenticationExtensionsClientOutputs, AuthenticationExtensionsPRFOutputs,
-                    AuthenticatorAttachment, RelyingParty, RpIdHash,
+                    AuthenticatorAttachment, PublicKeyCredentialDescriptor, RelyingParty, RpIdHash,
                 },
             },
             transport::platform::device::Device,
@@ -2974,10 +2982,18 @@ pub mod test {
             hmac_secret_input: Option<HmacGetSecretOrPrf>,
             hmac_secret_response: Option<HmacSecretResponse>,
         ) -> Result<GetAssertionResult, CommandError> {
+            finalize_result_with_allow_list(vec![], hmac_secret_input, hmac_secret_response)
+        }
+
+        fn finalize_result_with_allow_list(
+            allow_list: Vec<PublicKeyCredentialDescriptor>,
+            hmac_secret_input: Option<HmacGetSecretOrPrf>,
+            hmac_secret_response: Option<HmacSecretResponse>,
+        ) -> Result<GetAssertionResult, CommandError> {
             let get_assertion = GetAssertion::new(
                 ClientDataHash([0x01; 32]),
                 RelyingParty::from("example.com"),
-                vec![],
+                allow_list,
                 Default::default(),
                 GetAssertionExtensions {
                     hmac_secret: hmac_secret_input,
@@ -3015,6 +3031,37 @@ pub mod test {
             dev.set_shared_secret(shared_secret);
             get_assertion.finalize_result(&dev, &mut result);
             Ok(result)
+        }
+
+        #[test]
+        fn finalize_result_fills_in_omitted_credential_from_single_entry_allow_list() {
+            let credential = PublicKeyCredentialDescriptor {
+                id: vec![1],
+                transports: vec![],
+            };
+            let result = finalize_result_with_allow_list(vec![credential.clone()], None, None)
+                .expect("Failed to run test");
+            assert_eq!(result.assertion.credentials, Some(credential));
+        }
+
+        #[test]
+        fn finalize_result_leaves_omitted_credential_with_several_allowed() {
+            let result = finalize_result_with_allow_list(
+                vec![
+                    PublicKeyCredentialDescriptor {
+                        id: vec![1],
+                        transports: vec![],
+                    },
+                    PublicKeyCredentialDescriptor {
+                        id: vec![2],
+                        transports: vec![],
+                    },
+                ],
+                None,
+                None,
+            )
+            .expect("Failed to run test");
+            assert_eq!(result.assertion.credentials, None);
         }
 
         /// Encrypted salt output for pin protocol 2: iv || ct
